@@ -1,6 +1,9 @@
 {
   "name": "dsh-bulwark",
-  "version": "0.1.0",
+  "version": "0.1.1",
+  "engines": {
+    "dsh": "^0.2.0-rc.2"
+  },
   "description": "DSH plugin: rule injection + tool/path protection",
   "type": "module",
   "license": "MIT",
