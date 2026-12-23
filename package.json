@@ -1,8 +1,8 @@
 {
   "name": "dsh-bulwark",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "engines": {
-    "dsh": "^0.2.0-rc.2"
+    "dsh": "^0.3.0-rc.1"
   },
   "description": "DSH plugin: rule injection + tool/path protection",
   "type": "module",
@@ -36,7 +36,8 @@
   "scripts": {
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "node --experimental-strip-types tests/shell-tokenizer.test.ts && node --experimental-strip-types tests/e2e.test.ts",
+    "test:unit": "node --experimental-strip-types tests/shell-tokenizer.test.ts",
     "test:e2e": "node --experimental-strip-types tests/e2e.test.ts",
     "clean": "rm -rf dist",
     "dev": "dsh web --patch cordis.yml"
@@ -45,8 +46,7 @@
     "@types/node": "^22.0.0",
     "jsdom": "^30.0.1",
     "tsdown": "^0.11.0",
-    "typescript": "^5.7.0",
-    "vitest": "^3.2.0"
+    "typescript": "^5.7.0"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "*"

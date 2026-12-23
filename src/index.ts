@@ -1,5 +1,5 @@
 /**
- * dsh-plugin-host-template —— 宿主端插件入口
+ * dsh-bulwark —— 宿主端插件入口
  *
  * 总体：本文件是整个包（单包，宿主半区）的唯一入口，被 tsdown 编译为
  *       dist/index.js，由根目录 cordis.yml 的 loader 条目按包名
@@ -8,21 +8,19 @@
  * 定义：导出形态遵循项目约定——**只用具名导出**（name / inject / apply），
  *       不使用默认导出对象，两种形态不混写。
  *
- * 举例：web profile 下 DSH 启动后请求
- *       GET /dsh-plugin-host-template-test  →  { "serverTime": 1730000000000 }
- *       （headless profile 没有 webServer 服务，这条路由不注册）
- *       每次工具调用在宿主 stdout 上多打一行 [dsh-bulwark:guard] 记录。
- *       卡 5 起 guard 还会拦下对受保护路径的写 / 改 / 删，只读操作一律放行。
- *       卡 6 起守则文本 / 受保护路径 / 删除规则都从 JSON 配置读，见 CONFIG.md。
+ * 举例：apply() 注册 systemPrompt 守则段，并向 tools.guard() 挂一个同步守卫：
+ *       每次工具调用前检查 bash / 文件写类工具 / plugin_manager / apply_patch，
+ *       命中受保护路径或受保护插件删除时返回字符串阻止执行，只读操作一律放行。
+ *       守则文本 / 受保护路径 / 删除规则都来自 JSON 配置，见 CONFIG.md。
  *
  * 详细：@deepseek-ai/* 只允许 `import type`（编译期擦除），运行时不引入宿主实现，
- *       宿主能力（tools / webServer / systemPrompt 等）统一由 DSH 在运行时注入。
+ *       宿主能力（tools / systemPrompt 等）统一由 DSH 在运行时注入。
  */
 
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, watch } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 
 // 卡 3：shell 词法切分（纯函数、零依赖），用来替代脆弱的字符串 includes / 手写 split
 import { splitCommand } from './shell-tokenizer.ts'
@@ -31,18 +29,24 @@ import { splitCommand } from './shell-tokenizer.ts'
 import type { Context } from '@deepseek-ai/cordis'
 
 /** 插件名，必须与根目录 cordis.yml 的 loader 条目 name 一致 */
-export const name = 'dsh-plugin-host-template'
+export const name = 'dsh-bulwark'
 
 /**
- * 依赖的宿主服务：
- * - systemPrompt / tools 是硬依赖，直接写进 inject，DSH 会等服务就绪后再 apply；
- * - webServer 是可选能力——headless profile 里没有这个服务，若写进 inject，插件会
- *   一直 pending（waiting for service: webServer），所以改到 apply() 里判空。
+ * 依赖的宿主服务：systemPrompt / tools 是硬依赖，直接写进 inject，
+ * DSH 会等服务就绪后再 apply。
  */
 export const inject = ['systemPrompt', 'tools']
 
-/** 宿主侧 HTTP 路由，与 README「HTTP 接口」章节保持一致 */
-const ROUTE_PATH = '/dsh-plugin-host-template-test'
+/**
+ * 守卫调试开关：默认关闭。只有设置 DSH_BULWARK_DEBUG=1 才打印工具调用的
+ * 名称与参数（参数可能含命令原文、密钥等敏感信息，切勿默认开启）。
+ */
+const DEBUG_ENABLED = process.env.DSH_BULWARK_DEBUG === '1'
+
+/** 守卫调试日志（受 DSH_BULWARK_DEBUG 控制） */
+function debugLog(...args: unknown[]): void {
+  if (DEBUG_ENABLED) console.log('[dsh-bulwark:debug]', ...args)
+}
 
 /** 守则段名字：全局唯一，注册与顺序查询都用它 */
 const RULES_SECTION = 'dsh-bulwark:rules'
@@ -606,6 +610,73 @@ const OVERWRITE_VERBS = ['truncate', 'tee']
 const SCRIPT_VERBS = ['python', 'python3', 'node']
 
 /**
+ * 卡 12：其它会写文件的动词（保守近似，宁可多拦不可漏拦）。
+ * - DIRECT_WRITE_VERBS：任一非选项操作数都是写入目标；
+ * - MODE_VERBS：第一个非选项操作数是模式 / 属主，其余才是文件；
+ * - IN_PLACE_EDIT_VERBS：带 -i / --in-place 时，其余操作数都是写入目标。
+ */
+const DIRECT_WRITE_VERBS = ['touch', 'mkdir', 'rmdir', 'unlink', 'shred', 'mkfifo']
+const MODE_VERBS = ['chmod', 'chown', 'chgrp']
+const IN_PLACE_EDIT_VERBS = ['sed', 'perl']
+
+/** git 只读子命令：在受保护目录里跑它们不写文件；其余子命令一律视为可能写入 */
+const GIT_READONLY_SUBCOMMANDS = [
+  'status',
+  'log',
+  'diff',
+  'show',
+  'blame',
+  'rev-parse',
+  'ls-files',
+  'cat-file',
+  'describe',
+  'shortlog',
+  'grep',
+  'show-ref',
+]
+
+/**
+ * 卡 12：一组操作数里是否存在落在受保护路径内的非选项操作数。
+ *
+ * @param operands 动词之后的操作数 token 列表
+ * @param cwd 当前跟踪的 cwd（可能 undefined）
+ * @param pathsOverride 可选的受保护路径列表（测试注入用）
+ */
+function hasOperandUnderProtected(
+  operands: string[],
+  cwd: string | undefined,
+  pathsOverride?: string[],
+): boolean {
+  for (const token of operands) {
+    const candidate = operandPath(token)
+    if (candidate.startsWith('-')) continue
+    const absolute = resolvePathToken(candidate, cwd)
+    if (absolute !== undefined && isProtectedPath(absolute, pathsOverride)) return true
+  }
+  return false
+}
+
+/**
+ * 卡 12：从 apply_patch 工具的补丁文本里提取所有会被写入的路径。
+ *
+ * 识别的头部行：`*** Add File: <path>`、`*** Update File: <path>`、
+ * `*** Delete File: <path>`、`*** Move to: <path>`。
+ *
+ * @param patchText apply_patch 的输入文本（args.input）
+ * @returns 补丁涉及的路径列表（可能为空）
+ */
+export function extractApplyPatchPaths(patchText: string): string[] {
+  const paths: string[] = []
+  for (const line of patchText.split(/\r?\n/)) {
+    const match = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/.exec(line.trimEnd())
+    if (match === null) continue
+    const candidate = match[1].trim()
+    if (candidate.length > 0) paths.push(candidate)
+  }
+  return paths
+}
+
+/**
  * 卡 4：python 内联脚本里「以写模式打开绝对路径」的模式。
  *
  * 只认 open( 的第一个参数是 / 开头的字符串、第二个参数是 w / a / x 三种写模式；
@@ -784,7 +855,7 @@ export function isProtectedPathModification(
   // 相对路径判断整条跳过（绝对路径判断照常），并打一条日志说明。
   let cwd = resolveInitialCwd(initialCwd)
   if (cwd === undefined) {
-    console.log('[dsh-bulwark:guard] cwd unavailable, relative path checks skipped')
+    debugLog('cwd unavailable, relative path checks skipped')
   }
 
   for (const tokens of segments) {
@@ -856,34 +927,96 @@ export function isProtectedPathModification(
       if (inlineScriptModifiesProtectedPath(verb, tokens.join(' '), pathsOverride)) return true
       continue
     }
+
+    // 卡 12：其它直接写文件的动词（touch / mkdir / rmdir / unlink / shred ...）。
+    if (DIRECT_WRITE_VERBS.includes(verb)) {
+      if (hasOperandUnderProtected(operands, cwd, pathsOverride)) return true
+      continue
+    }
+
+    // 卡 12：chmod / chown / chgrp —— 跳过第一个非选项操作数（模式 / 属主），其余视为目标。
+    if (MODE_VERBS.includes(verb)) {
+      let skippedMode = false
+      for (const token of operands) {
+        const candidate = operandPath(token)
+        if (candidate.startsWith('-')) continue
+        if (!skippedMode) {
+          skippedMode = true
+          continue
+        }
+        const absolute = resolvePathToken(candidate, cwd)
+        if (absolute !== undefined && isProtectedPath(absolute, pathsOverride)) return true
+      }
+      continue
+    }
+
+    // 卡 12：sed -i / perl -i 就地编辑 —— 只有带 -i 时才视为写入。
+    if (IN_PLACE_EDIT_VERBS.includes(verb)) {
+      const inPlace = operands.some((token) => {
+        const cleaned = stripQuotes(token)
+        return cleaned === '--in-place' || cleaned.startsWith('--in-place=') || /^-[^-]*i/.test(cleaned)
+      })
+      if (inPlace && hasOperandUnderProtected(operands, cwd, pathsOverride)) return true
+      continue
+    }
+
+    // 卡 12：find ... -delete —— 起始路径（第一个以 - 开头的 token 之前的部分）落在受保护路径就拦。
+    if (verb === 'find') {
+      const hasDelete = operands.some((token) => stripQuotes(token) === '-delete')
+      if (hasDelete) {
+        for (const token of operands) {
+          const candidate = stripQuotes(token)
+          if (candidate.startsWith('-')) break
+          const absolute = resolvePathToken(candidate, cwd)
+          if (absolute !== undefined && isProtectedPath(absolute, pathsOverride)) return true
+        }
+      }
+      continue
+    }
+
+    // 卡 12：git —— 受保护目录里的 git 子命令（除只读白名单外）视为可能写入。
+    if (verb === 'git') {
+      let gitCwd = cwd
+      let subcommand: string | undefined
+      const gitArgs = operands.map((token) => stripQuotes(token))
+      for (let i = 0; i < gitArgs.length; i += 1) {
+        const token = gitArgs[i]
+        if (token === '-C' && i + 1 < gitArgs.length) {
+          gitCwd = resolvePathToken(gitArgs[i + 1], gitCwd)
+          i += 1
+          continue
+        }
+        if (token === '--git-dir' || token === '--work-tree' || token === '-c') {
+          if (i + 1 < gitArgs.length) {
+            if (token !== '-c') {
+              const target = resolvePathToken(gitArgs[i + 1], gitCwd)
+              if (target !== undefined && isProtectedPath(target, pathsOverride)) return true
+            }
+            i += 1
+          }
+          continue
+        }
+        if (token.startsWith('-')) continue
+        subcommand = token
+        break
+      }
+      const gitDirProtected = gitCwd !== undefined && isProtectedPath(gitCwd, pathsOverride)
+      if (gitDirProtected && (subcommand === undefined || !GIT_READONLY_SUBCOMMANDS.includes(subcommand))) {
+        return true
+      }
+      continue
+    }
   }
 
   return false
 }
 
 /**
- * 插件主体：注册宿主侧 HTTP 接口 + 注入 dsh-bulwark 守则段 + 挂工具守卫。
+ * 插件主体：注入 dsh-bulwark 守则段 + 挂工具守卫。
  *
  * @param ctx Cordis 上下文（由 DSH 在运行时注入，本地仅用类型）
  */
 export function apply(ctx: Context): void {
-  // webServer 是可选能力：web profile 有它，headless profile 没有。
-  // 注意判空不能用 ctx.webServer：cordis 的 Context 是 Proxy，读取没有 inject 的
-  // 服务会抛 `cannot get property "webServer" without inject`；ctx.get() 才是
-  // 「不要求 inject」的安全读法，未提供该服务时返回 undefined。
-  // 有就注册 HTTP 路由，没有就整段跳过，插件照常加载（不再 pending）。
-  const webServer = ctx.get('webServer')
-  if (webServer !== undefined) {
-    webServer.register({
-      kind: 'exact',
-      path: ROUTE_PATH,
-      handler: (_req, res) => {
-        res.setHeader('content-type', 'application/json; charset=utf-8')
-        res.end(JSON.stringify({ serverTime: Date.now() }))
-      },
-    })
-  }
-
   // 守则注入：注册一个 systemPrompt 段。section() 返回的是可撤销该段的
   // disposer，交给 ctx.effect() 托管，插件卸载 / 重载时自动撤销，不会在
   // 提示词里留下悬空段落。
@@ -905,23 +1038,24 @@ export function apply(ctx: Context): void {
   // 注册的是同步守卫，每次工具调用前都会收到 exec（Readonly<ToolExecution>）。
   // 卡 4 起对 bash 调用做删除语义识别；卡 5 起再补两条：bash 里对受保护路径的
   // 写 / 删 / 移动，以及 write / edit / str_replace_editor 指向受保护路径的调用。
+  // 卡 12 起追加：apply_patch 的补丁路径、更多写文件动词（sed -i / touch / git 等）。
   // 命中时返回字符串阻止执行（宿主把返回的字符串当作 block 原因）；未命中返回
   // undefined 放行。read / grep / glob 等只读工具完全不参与判断。
   // 守卫体内刻意不抛错：即使 exec 结构不符合预期（字段缺失、甚至不是对象），
-  // 也要走到 console.log 并原样放行，绝不能让一次异常打断工具调用链路。
+  // 也要原样放行，绝不能让一次异常打断工具调用链路。
   // guard() 返回的是撤销该守卫的 disposer，同样交给 ctx.effect() 托管，
   // 插件卸载 / 重载时自动摘除，不会留下悬空守卫。
+  // 日志默认静默，只有 DSH_BULWARK_DEBUG=1 才打印工具参数（可能含敏感信息）。
   ctx.effect(
     () =>
       ctx.tools.guard((exec) => {
-        console.log('[dsh-bulwark:guard]', exec?.name, exec?.arguments)
+        debugLog('guard', exec?.name, exec?.arguments)
 
         // 卡 4 / 卡 5：只识别 bash 调用。可选链保证 exec / exec.arguments 缺失或
         // 不是对象时 command 只是 undefined，判断逻辑照常走完，不会抛错。
         if (exec?.name === 'bash') {
           const command = exec?.arguments?.command
-          // 检查前先打印原文，方便调试匹配为什么不生效。
-          console.log('[dsh-bulwark:guard] bash command:', command)
+          debugLog('guard bash command:', command)
 
           if (typeof command === 'string') {
             // 卡 4：删除受保护工具（dsh plugin remove / pnpm remove 等）。
@@ -941,6 +1075,25 @@ export function apply(ctx: Context): void {
               )
             ) {
               return 'blocked: protected path modification'
+            }
+          }
+        }
+
+        // 卡 12：apply_patch 不走 bash，也不在下面的 write/edit 名单里，
+        // 这里单独解析补丁头部的路径并做受保护路径判断。
+        if (exec?.name === 'apply_patch') {
+          const args = exec?.arguments
+          if (args !== null && typeof args === 'object') {
+            const patchText = (args as Record<string, unknown>).input
+            if (typeof patchText === 'string') {
+              const workspace = exec?.workspace
+              const cwd = resolveInitialCwd(typeof workspace === 'string' ? workspace : undefined)
+              for (const candidate of extractApplyPatchPaths(patchText)) {
+                const absolute = resolvePathToken(candidate, cwd)
+                if (absolute !== undefined && isProtectedPath(absolute)) {
+                  return 'blocked: protected path modification'
+                }
+              }
             }
           }
         }
@@ -1034,8 +1187,13 @@ export function apply(ctx: Context): void {
       }
 
       try {
-        watcher = watch(CONFIG_PATH, (eventType: string) => {
-          if (eventType !== 'change') return
+        // 卡 12：watch 目录而不是单个文件——编辑器原子保存（写临时文件再 rename）
+        // 在单文件 watch 上会丢事件、甚至使 watcher 失效；目录 watch 能同时收到
+        // rename / change 事件，覆盖原子保存与文件新建两种场景。
+        const configFileName = basename(CONFIG_PATH)
+        watcher = watch(configDir, (_eventType: string, changedName: string | null) => {
+          // 只关心配置文件本身（目录里其它文件的变化忽略）
+          if (changedName !== null && changedName !== configFileName) return
           try {
             const stat = statSync(CONFIG_PATH)
             const mtime = stat.mtimeMs

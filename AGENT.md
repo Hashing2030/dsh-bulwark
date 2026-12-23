@@ -2,48 +2,55 @@
 
 ## 项目概述
 
-本项目是基于 DeepSeek Harness (DSH) 插件系统构建的会话管理插件 **dsh-plugin-create-template**，帮助用户快速识别哪些会话需要重点跟进。
+**dsh-bulwark**（旧名 dsh-fortress）是一个 DeepSeek Harness (DSH) 插件：向 systemPrompt 注入一段可配置的守则，并在工具调用层拦截对受保护路径的修改与对受保护插件的卸载。
 
-- 宿主框架：DeepSeek Harness (DSH) 插件系统（一切皆插件）
-- 语言：TypeScript 5（ESM，package.json `type: module`）
+- 宿主框架：DeepSeek Harness (DSH) 插件系统
+- 语言：TypeScript 5（ESM，`package.json` 为 `type: module`）
 - 插件框架：Cordis（`@deepseek-ai/cordis`），`ctx.effect` 生命周期托管
-- 配置 Schema：Schemastery（`@deepseek-ai/schemastery`）
-- 客户端：React + 客户端槽位（slots / clientRuntime / SessionStandardProps）
-- 类型化 RPC：Typert RPC（构建时生成客户端桩 + 宿主服务桩）
-- 单包结构（卡 8）：宿主代码在根包 `src/`，客户端半区（Canvas demo）已整体删除
+- 形态：单包、仅宿主端（无客户端、无 React、无 HTTP 路由）
+- 入口：`src/index.ts`（具名导出 `name` / `inject` / `apply`），由 `tsdown` 打成 `dist/index.js`
+- 词法切分：`src/shell-tokenizer.ts`（纯函数、零依赖）
+- 配置文件：`$DSH_HOME/dsh-bulwark/config.json`（未设 DSH_HOME 时退回 `~/.dsh`），字段见 `CONFIG.md`
+- 守卫调试：设置 `DSH_BULWARK_DEBUG=1` 才输出 `[dsh-bulwark:debug]` 日志（默认静默）
+- 逃生通道：`DSH_FORTRESS_DISABLE=1` 让 DSH 启动时完全不加载本插件（变量名是旧名遗留，勿改）
+
+> 本插件是**基于命令文本与工具名的启发式守卫**，用于拦截 AI 误操作，不是安全沙箱；
+> 绕过面与限制见 README「威胁模型与已知边界」。
+
+## 项目结构
+
+- `src/index.ts` —— 插件主体：配置读取 / 守则注入 / `tools.guard()` 守卫 / 配置热重载
+- `src/shell-tokenizer.ts` —— bash 命令词法切分
+- `tests/e2e.test.ts` —— 端到端回归（迷你测试框架，node 直接运行）
+- `tests/shell-tokenizer.test.ts` —— tokenizer 用例
+- `scripts/protect.sh` —— 配置 CLI（add / list / remove / test / set-rules）
+- `types/deepseek-ai.d.ts` —— `@deepseek-ai/*` 类型桩
+- `cordis.yml` / `cordis.patch.yml` —— loader 补丁（两份内容必须一致）
 
 ## 核心操作指令
 
-- 安装依赖：`pnpm install`（仓库根目录与各 package 下分别执行）
-- 本地开发启动：`pnpm dsh web --patch <绝对路径>/cordis.yml`（须从项目根目录运行，避免识别失败）
-- 类型检查：`pnpm typecheck`（修改类型定义后必须执行）
-- 构建打包：按各 package 的 `package.json` scripts 执行（如 `build` 生成 `dist/client.js` 等）
-- 运行测试：`pnpm test`（Vitest 框架，ESM 原生支持）
+- 安装依赖：`pnpm install`
+- 类型检查：`pnpm typecheck`
+- 构建：`pnpm build`（tsdown → `dist/index.js`）
+- 测试：`pnpm test`（先 tokenizer 再 e2e）；也可单独 `pnpm test:e2e`
+- 本地开发启动：`dsh web --patch cordis.yml`（须从项目根目录运行）
 
 ## 代码风格规范
 
-- 组件开发：优先使用函数式组件 + React Hooks，禁止使用类组件。
-- 类型定义：必须使用 TypeScript 强类型约束，禁止使用 `any` 类型（特殊场景需注释说明）。
-- 模块拆分：所有代码按功能点拆分模块文件，单文件行数不超过 800 行。
-- 代码注释：采用「总体 → 定义 → 举例 → 详细」四层结构，使用中文注释。
+- 类型定义：必须使用 TypeScript 强类型约束，禁止 `any`（特殊场景需注释说明）。
+- 模块拆分：按功能点拆分模块，单文件尽量不超过 800 行。
+- 代码注释：中文注释，四层结构（总体 → 定义 → 举例 → 详细）。
 - 命名规范：变量名直接反映含义，避免缩写。
+- Git 提交信息使用中文（或 `chore:` 等前缀 + 中文说明）。
 
-## 安全与合规要求
+## 安全要求
 
-- 敏感凭证：API 密钥、数据库连接信息必须从环境变量读取，严禁硬编码。
-- 接口请求：客户端→宿主调用必须通过类型化 Typert RPC 或宿主注册的 `/dsh-plugin-host-template-*` HTTP 接口，禁止绕过封装直接访问。
-- DOM 操作：客户端仅操作自身锚点定位的 DOM 节点区域，永不触碰宿主数据源之外的 DOM。
+- 敏感凭证：API 密钥、令牌必须从环境变量或本地密钥存储读取，严禁写进仓库，也不要写进日志。
+- 守卫日志不能默认打印工具参数（命令原文可能含密钥）；调试日志由 `DSH_BULWARK_DEBUG=1` 控制。
 
 ## 注意事项（红线）
 
-- 绝对不要修改宿主框架（`node_modules`、`@deepseek-ai/*`）里的任何东西。
-- 涉及宿主接口、投影注册、客户端槽位等跨层契约的改动，必须先查阅 `docs/` 下的官方 API 核对文档（`dsh-session-manager.md` / `dsh-tidychat.md`）。
-- 涉及会话数据结构、投影 schema 的改动，必须先告知我。
-- 代码注释和 Git 提交信息请使用中文。
-
-## 项目约束规则（自动加载）
-
-执行本项目任务时，必须自动加载以下项目规则文件，并以其为准：
-
-- `./rules/openspec_rules.md` —— OpenSpec Agent 执行规则（优先级原则、技能查找、版本检查、配置加载）
-- `./openspec/config.yaml` —— 项目上下文与工作流规则（技术栈、项目结构、workflow / tasks / proposal / design / specs / sync / execution 约束）
+- 不要修改宿主框架（`node_modules`、`@deepseek-ai/*`）里的任何东西；对 `@deepseek-ai/*` 只用 `import type`。
+- 修改守卫逻辑前先看 `tests/e2e.test.ts`，改动后 `pnpm test` 必须通过。
+- 配置文件改动会热重载（目录 watch）；不要把 `DSH_HOME` 写死为个人路径。
+- 变更前检查分叉/未提交修改，不要回滚用户本地未提交的改动。

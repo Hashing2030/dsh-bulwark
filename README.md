@@ -5,10 +5,22 @@ DSH 插件：向 systemPrompt 注入守则段，并在工具调用层拦截受�
 ## 功能
 
 - **守则注入**：把一个可配置的守则段写进 systemPrompt，位置由中心顺序表推导。
-- **路径保护**：拦截对 protectedPaths 内路径的写 / 删 / 移动（含相对路径与 cd 链解析、重定向、dd / truncate / tee、python / node 内联脚本）。
+- **路径保护**：拦截对 protectedPaths 内路径的写 / 删 / 移动（含相对路径与 cd 链解析、重定向、dd / truncate / tee、python / node 内联脚本、apply_patch 补丁、sed -i / perl -i、touch / mkdir / chmod / find -delete、受保护目录内的 git 写动作等）。
 - **插件卸载保护**：命中 protectedRemovalPatterns 关键词的卸载 / 删除命令一律拦截。
-- **配置热重载**：监听 config.json，改动后无需重启。
+- **配置热重载**：监听 config.json，改动后无需重启（目录 watch，兼容编辑器原子保存）。
 - **逃生通道**：一个环境变量即可完全禁用。
+- **调试开关**：`DSH_BULWARK_DEBUG=1` 才会把工具参数写进宿主日志（默认静默，避免命令原文 / 密钥落日志）。
+
+## 威胁模型与已知边界
+
+本插件的守卫是**基于命令文本与工具名的启发式匹配**，目标是拦下 AI 误操作（比如误删受保护目录），**不是安全沙箱**：
+
+- 变量展开、命令替换、编码后的脚本、`xargs` / `-exec` 包装，以及未经列名的新工具 / MCP 工具都可能绕过。
+- 判断只覆盖常见写动词和常见工具名（bash / write / edit / str_replace_editor / apply_patch / plugin_manager），不做 shell AST 级求值。
+- 相对路径依赖 `exec.workspace` 或 `process.cwd()`；拿不到 cwd 时只判断绝对路径。
+- 需要真正隔离时，请配合文件系统权限、容器或只读挂载，不要单独依赖本插件。
+
+调试守卫时可临时 `DSH_BULWARK_DEBUG=1 dsh web` 查看 `[dsh-bulwark:debug]` 日志。
 
 ## 安装
 
@@ -90,7 +102,8 @@ dsh web --patch cordis.yml    # 用源码路径加载，不用装
 ## 测试
 
 ```
-pnpm test:e2e       # 71 条端到端回归
+pnpm test           # tokenizer 20 条 + 端到端 96 条
+pnpm test:e2e       # 只跑端到端回归（96 条）
 ```
 
 ## 相关文档

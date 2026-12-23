@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, watch } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 //#region src/shell-tokenizer.ts
 /**
@@ -121,16 +121,21 @@ function splitCommand(command) {
 //#endregion
 //#region src/index.ts
 /** 插件名，必须与根目录 cordis.yml 的 loader 条目 name 一致 */
-const name = "dsh-plugin-host-template";
+const name = "dsh-bulwark";
 /**
-* 依赖的宿主服务：
-* - systemPrompt / tools 是硬依赖，直接写进 inject，DSH 会等服务就绪后再 apply；
-* - webServer 是可选能力——headless profile 里没有这个服务，若写进 inject，插件会
-*   一直 pending（waiting for service: webServer），所以改到 apply() 里判空。
+* 依赖的宿主服务：systemPrompt / tools 是硬依赖，直接写进 inject，
+* DSH 会等服务就绪后再 apply。
 */
 const inject = ["systemPrompt", "tools"];
-/** 宿主侧 HTTP 路由，与 README「HTTP 接口」章节保持一致 */
-const ROUTE_PATH = "/dsh-plugin-host-template-test";
+/**
+* 守卫调试开关：默认关闭。只有设置 DSH_BULWARK_DEBUG=1 才打印工具调用的
+* 名称与参数（参数可能含命令原文、密钥等敏感信息，切勿默认开启）。
+*/
+const DEBUG_ENABLED = process.env.DSH_BULWARK_DEBUG === "1";
+/** 守卫调试日志（受 DSH_BULWARK_DEBUG 控制） */
+function debugLog(...args) {
+	if (DEBUG_ENABLED) console.log("[dsh-bulwark:debug]", ...args);
+}
 /** 守则段名字：全局唯一，注册与顺序查询都用它 */
 const RULES_SECTION = "dsh-bulwark:rules";
 /**
@@ -634,6 +639,76 @@ const SCRIPT_VERBS = [
 	"node"
 ];
 /**
+* 卡 12：其它会写文件的动词（保守近似，宁可多拦不可漏拦）。
+* - DIRECT_WRITE_VERBS：任一非选项操作数都是写入目标；
+* - MODE_VERBS：第一个非选项操作数是模式 / 属主，其余才是文件；
+* - IN_PLACE_EDIT_VERBS：带 -i / --in-place 时，其余操作数都是写入目标。
+*/
+const DIRECT_WRITE_VERBS = [
+	"touch",
+	"mkdir",
+	"rmdir",
+	"unlink",
+	"shred",
+	"mkfifo"
+];
+const MODE_VERBS = [
+	"chmod",
+	"chown",
+	"chgrp"
+];
+const IN_PLACE_EDIT_VERBS = ["sed", "perl"];
+/** git 只读子命令：在受保护目录里跑它们不写文件；其余子命令一律视为可能写入 */
+const GIT_READONLY_SUBCOMMANDS = [
+	"status",
+	"log",
+	"diff",
+	"show",
+	"blame",
+	"rev-parse",
+	"ls-files",
+	"cat-file",
+	"describe",
+	"shortlog",
+	"grep",
+	"show-ref"
+];
+/**
+* 卡 12：一组操作数里是否存在落在受保护路径内的非选项操作数。
+*
+* @param operands 动词之后的操作数 token 列表
+* @param cwd 当前跟踪的 cwd（可能 undefined）
+* @param pathsOverride 可选的受保护路径列表（测试注入用）
+*/
+function hasOperandUnderProtected(operands, cwd, pathsOverride) {
+	for (const token of operands) {
+		const candidate = operandPath(token);
+		if (candidate.startsWith("-")) continue;
+		const absolute = resolvePathToken(candidate, cwd);
+		if (absolute !== void 0 && isProtectedPath(absolute, pathsOverride)) return true;
+	}
+	return false;
+}
+/**
+* 卡 12：从 apply_patch 工具的补丁文本里提取所有会被写入的路径。
+*
+* 识别的头部行：`*** Add File: <path>`、`*** Update File: <path>`、
+* `*** Delete File: <path>`、`*** Move to: <path>`。
+*
+* @param patchText apply_patch 的输入文本（args.input）
+* @returns 补丁涉及的路径列表（可能为空）
+*/
+function extractApplyPatchPaths(patchText) {
+	const paths = [];
+	for (const line of patchText.split(/\r?\n/)) {
+		const match = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/.exec(line.trimEnd());
+		if (match === null) continue;
+		const candidate = match[1].trim();
+		if (candidate.length > 0) paths.push(candidate);
+	}
+	return paths;
+}
+/**
 * 卡 4：python 内联脚本里「以写模式打开绝对路径」的模式。
 *
 * 只认 open( 的第一个参数是 / 开头的字符串、第二个参数是 w / a / x 三种写模式；
@@ -788,7 +863,7 @@ function inlineScriptModifiesProtectedPath(verb, text, pathsOverride) {
 function isProtectedPathModification(command, pathsOverride, initialCwd) {
 	const segments = collectSegments(command, 0);
 	let cwd = resolveInitialCwd(initialCwd);
-	if (cwd === void 0) console.log("[dsh-bulwark:guard] cwd unavailable, relative path checks skipped");
+	if (cwd === void 0) debugLog("cwd unavailable, relative path checks skipped");
 	for (const tokens of segments) {
 		for (const target of redirectionTargets(tokens)) {
 			const absolute = resolvePathToken(target, cwd);
@@ -841,24 +916,80 @@ function isProtectedPathModification(command, pathsOverride, initialCwd) {
 			if (inlineScriptModifiesProtectedPath(verb, tokens.join(" "), pathsOverride)) return true;
 			continue;
 		}
+		if (DIRECT_WRITE_VERBS.includes(verb)) {
+			if (hasOperandUnderProtected(operands, cwd, pathsOverride)) return true;
+			continue;
+		}
+		if (MODE_VERBS.includes(verb)) {
+			let skippedMode = false;
+			for (const token of operands) {
+				const candidate = operandPath(token);
+				if (candidate.startsWith("-")) continue;
+				if (!skippedMode) {
+					skippedMode = true;
+					continue;
+				}
+				const absolute = resolvePathToken(candidate, cwd);
+				if (absolute !== void 0 && isProtectedPath(absolute, pathsOverride)) return true;
+			}
+			continue;
+		}
+		if (IN_PLACE_EDIT_VERBS.includes(verb)) {
+			const inPlace = operands.some((token) => {
+				const cleaned = stripQuotes(token);
+				return cleaned === "--in-place" || cleaned.startsWith("--in-place=") || /^-[^-]*i/.test(cleaned);
+			});
+			if (inPlace && hasOperandUnderProtected(operands, cwd, pathsOverride)) return true;
+			continue;
+		}
+		if (verb === "find") {
+			const hasDelete = operands.some((token) => stripQuotes(token) === "-delete");
+			if (hasDelete) for (const token of operands) {
+				const candidate = stripQuotes(token);
+				if (candidate.startsWith("-")) break;
+				const absolute = resolvePathToken(candidate, cwd);
+				if (absolute !== void 0 && isProtectedPath(absolute, pathsOverride)) return true;
+			}
+			continue;
+		}
+		if (verb === "git") {
+			let gitCwd = cwd;
+			let subcommand;
+			const gitArgs = operands.map((token) => stripQuotes(token));
+			for (let i = 0; i < gitArgs.length; i += 1) {
+				const token = gitArgs[i];
+				if (token === "-C" && i + 1 < gitArgs.length) {
+					gitCwd = resolvePathToken(gitArgs[i + 1], gitCwd);
+					i += 1;
+					continue;
+				}
+				if (token === "--git-dir" || token === "--work-tree" || token === "-c") {
+					if (i + 1 < gitArgs.length) {
+						if (token !== "-c") {
+							const target = resolvePathToken(gitArgs[i + 1], gitCwd);
+							if (target !== void 0 && isProtectedPath(target, pathsOverride)) return true;
+						}
+						i += 1;
+					}
+					continue;
+				}
+				if (token.startsWith("-")) continue;
+				subcommand = token;
+				break;
+			}
+			const gitDirProtected = gitCwd !== void 0 && isProtectedPath(gitCwd, pathsOverride);
+			if (gitDirProtected && (subcommand === void 0 || !GIT_READONLY_SUBCOMMANDS.includes(subcommand))) return true;
+			continue;
+		}
 	}
 	return false;
 }
 /**
-* 插件主体：注册宿主侧 HTTP 接口 + 注入 dsh-bulwark 守则段 + 挂工具守卫。
+* 插件主体：注入 dsh-bulwark 守则段 + 挂工具守卫。
 *
 * @param ctx Cordis 上下文（由 DSH 在运行时注入，本地仅用类型）
 */
 function apply(ctx) {
-	const webServer = ctx.get("webServer");
-	if (webServer !== void 0) webServer.register({
-		kind: "exact",
-		path: ROUTE_PATH,
-		handler: (_req, res) => {
-			res.setHeader("content-type", "application/json; charset=utf-8");
-			res.end(JSON.stringify({ serverTime: Date.now() }));
-		}
-	});
 	ctx.effect(() => ctx.systemPrompt.section({
 		name: RULES_SECTION,
 		order: resolveRulesOrder(ctx),
@@ -868,14 +999,28 @@ function apply(ctx) {
 		interpolate: false
 	}), "dsh-bulwark:rules section");
 	ctx.effect(() => ctx.tools.guard((exec) => {
-		console.log("[dsh-bulwark:guard]", exec?.name, exec?.arguments);
+		debugLog("guard", exec?.name, exec?.arguments);
 		if (exec?.name === "bash") {
 			const command = exec?.arguments?.command;
-			console.log("[dsh-bulwark:guard] bash command:", command);
+			debugLog("guard bash command:", command);
 			if (typeof command === "string") {
 				if (isProtectedRemoval(command)) return "blocked: protected tool removal";
 				const workspace = exec?.workspace;
 				if (isProtectedPathModification(command, void 0, typeof workspace === "string" ? workspace : void 0)) return "blocked: protected path modification";
+			}
+		}
+		if (exec?.name === "apply_patch") {
+			const args = exec?.arguments;
+			if (args !== null && typeof args === "object") {
+				const patchText = args.input;
+				if (typeof patchText === "string") {
+					const workspace = exec?.workspace;
+					const cwd = resolveInitialCwd(typeof workspace === "string" ? workspace : void 0);
+					for (const candidate of extractApplyPatchPaths(patchText)) {
+						const absolute = resolvePathToken(candidate, cwd);
+						if (absolute !== void 0 && isProtectedPath(absolute)) return "blocked: protected path modification";
+					}
+				}
 			}
 		}
 		if (exec?.name === "plugin_manager") {
@@ -914,8 +1059,9 @@ function apply(ctx) {
 			lastMtime = statSync(CONFIG_PATH).mtimeMs;
 		} catch {}
 		try {
-			watcher = watch(CONFIG_PATH, (eventType) => {
-				if (eventType !== "change") return;
+			const configFileName = basename(CONFIG_PATH);
+			watcher = watch(configDir, (_eventType, changedName) => {
+				if (changedName !== null && changedName !== configFileName) return;
 				try {
 					const stat = statSync(CONFIG_PATH);
 					const mtime = stat.mtimeMs;
@@ -938,4 +1084,4 @@ function apply(ctx) {
 }
 
 //#endregion
-export { CONFIG_PATH, DEFAULT_CONFIG, __getConfigForTest, __setConfigForTest, apply, getProtectedPathPrefixes, getProtectedPaths, getRulesText, inject, isProtectedPath, isProtectedPathModification, isProtectedRemoval, loadConfig, name, reloadConfig };
+export { CONFIG_PATH, DEFAULT_CONFIG, __getConfigForTest, __setConfigForTest, apply, extractApplyPatchPaths, getProtectedPathPrefixes, getProtectedPaths, getRulesText, inject, isProtectedPath, isProtectedPathModification, isProtectedRemoval, loadConfig, name, reloadConfig };

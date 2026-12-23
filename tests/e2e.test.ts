@@ -70,15 +70,17 @@ interface PluginModule {
   __setConfigForTest: (patch: Partial<FortressConfig>) => void
 }
 
-type GuardExec = { name?: unknown; arguments?: unknown }
+type GuardExec = { name?: unknown; arguments?: unknown; workspace?: unknown }
 type Guard = (exec: GuardExec | undefined) => string | undefined
 
 const MODULE_URL = new URL('../src/index.ts', import.meta.url).href
 
 const mod = (await import(MODULE_URL)) as PluginModule
-assert.equal(mod.name, 'dsh-plugin-host-template', '模块应导出插件名')
+assert.equal(mod.name, 'dsh-bulwark', '模块应导出插件名')
 
-const DEV_DIR = '/Users/liuzhaoyang/dsh-fortress-dev'
+// 卡 12：测试夹具改为在系统临时目录里临时创建，避免依赖某台机器上的固定路径；
+// realpathSync 解析 macOS 上 /var → /private/var 的符号链接，保证与插件归一化结果一致。
+const DEV_DIR = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-fortress-protected-')))
 
 /**
  * 卡 7 测试夹具：需要受保护路径的用例显式传入它（真实 guard 半区用
@@ -863,6 +865,117 @@ check('79', 'exec.arguments 是 undefined -> 放行不抛错', () => {
 })
 
 // ===========================================================================
+// 80-96 卡 12：apply_patch 与扩展写动词
+// ===========================================================================
+
+group('80-96 卡 12：apply_patch 与扩展写动词')
+
+const APPLY_PATCH_CASES: Array<{
+  id: string
+  label: string
+  input: unknown
+  workspace?: string
+  blocked: boolean
+}> = [
+  {
+    id: '80',
+    label: 'apply_patch Update File 受保护路径 -> 拦',
+    input: `*** Begin Patch\n*** Update File: ${DEV_DIR}/foo.txt\n@@\n-x\n+y\n*** End Patch`,
+    blocked: true,
+  },
+  {
+    id: '81',
+    label: 'apply_patch Add File 受保护路径 -> 拦',
+    input: `*** Begin Patch\n*** Add File: ${DEV_DIR}/new.txt\n+hi\n*** End Patch`,
+    blocked: true,
+  },
+  {
+    id: '82',
+    label: 'apply_patch Delete File 受保护路径 -> 拦',
+    input: `*** Begin Patch\n*** Delete File: ${DEV_DIR}/old.txt\n*** End Patch`,
+    blocked: true,
+  },
+  {
+    id: '83',
+    label: 'apply_patch Move to 受保护路径 -> 拦',
+    input: `*** Begin Patch\n*** Update File: /tmp/outside.txt\n*** Move to: ${DEV_DIR}/moved.txt\n@@\n-x\n+y\n*** End Patch`,
+    blocked: true,
+  },
+  {
+    id: '84',
+    label: 'apply_patch 受保护目录外的路径 -> 放行',
+    input: '*** Begin Patch\n*** Add File: /tmp/outside-new.txt\n+hi\n*** End Patch',
+    blocked: false,
+  },
+  {
+    id: '85',
+    label: 'apply_patch 相对路径 + workspace 在受保护目录内 -> 拦',
+    input: '*** Begin Patch\n*** Add File: foo.txt\n+hi\n*** End Patch',
+    workspace: DEV_DIR,
+    blocked: true,
+  },
+  {
+    id: '86',
+    label: 'apply_patch 缺 input -> 放行不抛错',
+    input: undefined,
+    blocked: false,
+  },
+]
+
+for (const item of APPLY_PATCH_CASES) {
+  check(item.id, item.label, () => {
+    const exec: GuardExec = { name: 'apply_patch', arguments: { input: item.input } }
+    if (item.workspace !== undefined) {
+      exec.workspace = item.workspace
+    }
+    const result = askGuard(exec)
+    if (item.blocked) {
+      assert.equal(result, 'blocked: protected path modification')
+    } else {
+      assert.equal(result, undefined, `guard 应放行，实际返回 ${JSON.stringify(result)}`)
+    }
+  })
+}
+
+const EXTENDED_VERB_CASES: Array<{ id: string; label: string; command: string; blocked: boolean }> = [
+  { id: '87', label: 'sed -i 改受保护路径 -> 拦', command: `sed -i 's/a/b/' ${DEV_DIR}/foo.txt`, blocked: true },
+  { id: '88', label: 'sed 不带 -i（只读）-> 放行', command: `sed 's/a/b/' ${DEV_DIR}/foo.txt`, blocked: false },
+  { id: '89', label: 'touch 受保护路径 -> 拦', command: `touch ${DEV_DIR}/new.txt`, blocked: true },
+  { id: '90', label: 'mkdir 受保护路径 -> 拦', command: `mkdir -p ${DEV_DIR}/newdir`, blocked: true },
+  { id: '91', label: 'chmod 受保护路径 -> 拦', command: `chmod 600 ${DEV_DIR}/foo.txt`, blocked: true },
+  { id: '92', label: 'find 受保护路径 -delete -> 拦', command: `find ${DEV_DIR} -name '*.tmp' -delete`, blocked: true },
+  { id: '93', label: 'git -C 受保护目录 checkout -> 拦', command: `git -C ${DEV_DIR} checkout -- foo.txt`, blocked: true },
+  { id: '94', label: 'git status（只读）-> 放行', command: `cd ${DEV_DIR} && git status`, blocked: false },
+  { id: '95', label: '在受保护目录内用相对路径 git checkout -> 拦', command: `cd ${DEV_DIR} && git checkout -- foo.txt`, blocked: true },
+]
+
+for (const item of EXTENDED_VERB_CASES) {
+  check(item.id, item.label, () => {
+    const result = askGuard(bashExec(item.command))
+    if (item.blocked) {
+      assert.equal(result, 'blocked: protected path modification')
+    } else {
+      assert.equal(result, undefined, `guard 应放行，实际返回 ${JSON.stringify(result)}`)
+    }
+  })
+}
+
+// 96：守卫日志默认静默（不把命令原文 / 参数写进宿主日志）
+check('96', '默认不向宿主日志输出工具参数', () => {
+  const logs: unknown[] = []
+  const original = console.log
+  console.log = (...args: unknown[]) => {
+    logs.push(args)
+  }
+  try {
+    liveGuard({ name: 'bash', arguments: { command: 'echo hi' } })
+  } finally {
+    console.log = original
+  }
+  assert.equal(logs.length, 0, `默认不应输出守卫日志，实际 ${logs.length} 条`)
+})
+
+// ===========================================================================
 // 收尾
 // ===========================================================================
 
@@ -870,6 +983,7 @@ check('79', 'exec.arguments 是 undefined -> 放行不抛错', () => {
 for (const dispose of effects) dispose()
 
 rmSync(tmpDir, { recursive: true, force: true })
+rmSync(DEV_DIR, { recursive: true, force: true })
 
 const total = passed + failures.length
 console.log(`\n${failures.length === 0 ? '✅ 全部通过' : '❌ 有失败'}：${passed}/${total} 条`)
